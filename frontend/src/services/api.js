@@ -2,11 +2,13 @@ import axios from 'axios';
 
 const API_BASE_URL = (
   import.meta.env.VITE_API_URL || 'https://ecoscan-ai-z9xn.onrender.com'
-).replace(/\/$/, '');
+)
+  .replace(/\/$/, '')
+  .replace(/\/api$/, '');
 
 const api = axios.create({
   baseURL: API_BASE_URL,
-  timeout: 60000, // 60s timeout for Render wake-up & multi-user upload queue
+  timeout: 60000,
 });
 
 export const checkHealth = async () => {
