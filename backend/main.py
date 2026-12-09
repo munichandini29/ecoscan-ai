@@ -20,8 +20,11 @@ from dotenv import load_dotenv
 load_dotenv(override=True)
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./ecoscan.db").strip()
+
 if DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)
+elif DATABASE_URL.startswith("postgresql://"):
+    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
 
 if DATABASE_URL.startswith("sqlite"):
     engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
@@ -473,7 +476,7 @@ def is_clean_result(ai_result: dict) -> bool:
 # --- API Endpoints ---
 @app.get("/api/health")
 def health_check():
-    db_backend = "postgresql" if DATABASE_URL.startswith("postgresql") else "sqlite"
+    db_backend = "postgresql" if "postgresql" in DATABASE_URL else "sqlite"
     return {
         "status": "healthy",
         "database": db_backend,
