@@ -13,6 +13,30 @@ import {
   Lock,
 } from 'lucide-react';
 import { analyzeThreatImage } from '../services/api';
+const compressImage = (file, maxDim = 800, quality = 0.8) =>
+  new Promise((resolve) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(objectUrl);
+      const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(img.width * scale);
+      canvas.height = Math.round(img.height * scale);
+      canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+      canvas.toBlob(
+        (blob) =>
+          resolve(blob ? new File([blob], file.name, { type: 'image/jpeg' }) : file),
+        'image/jpeg',
+        quality
+      );
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      resolve(file);
+    };
+    img.src = objectUrl;
+  });
 
 export default function UploadPage({ user }) {
   const [selectedFile, setSelectedFile] = useState(null);
@@ -53,18 +77,19 @@ export default function UploadPage({ user }) {
     handleLockGps();
   }, []);
 
-  const handleFileChange = (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setSelectedFile(file);
-    setResult(null);
-    setErrorMsg('');
-    setIsDuplicateError(false);
+  const handleFileChange = async (e) => {
+  const rawFile = e.target.files?.[0];
+  if (!rawFile) return;
+  const file = await compressImage(rawFile);
+  setSelectedFile(file);
+  setResult(null);
+  setErrorMsg('');
+  setIsDuplicateError(false);
 
-    const reader = new FileReader();
-    reader.onloadend = () => setPreviewUrl(reader.result);
-    reader.readAsDataURL(file);
-  };
+  const reader = new FileReader();
+  reader.onloadend = () => setPreviewUrl(reader.result);
+  reader.readAsDataURL(file);
+};
 
   const handleSubmit = async (e) => {
     e.preventDefault();

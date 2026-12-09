@@ -1,6 +1,7 @@
 import os
 import io
 import re
+import gc
 import math
 import json
 import base64
@@ -18,10 +19,15 @@ from dotenv import load_dotenv
 
 load_dotenv(override=True)
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./ecoscan.db")
-connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./ecoscan.db").strip()
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
-engine = create_engine(DATABASE_URL, connect_args=connect_args)
+if DATABASE_URL.startswith("sqlite"):
+    engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+else:
+    engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_recycle=300)
+
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
@@ -59,7 +65,7 @@ def get_db():
         db.close()
 
 
-app = FastAPI(title="EcoScan AI Cloud CLIP Vision & Municipal SLA Pipeline", version="7.5.0")
+app = FastAPI(title="EcoScan AI Cloud CLIP Vision & Municipal SLA Pipeline", version="7.6.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -153,8 +159,8 @@ MIN_MARGIN_OVER_CLEAN = 0.08
 MIN_SCENE_SIMILARITY = 0.62
 MAX_GEO_DISTANCE_METERS = 100.0
 DUPLICATE_IMAGE_SIMILARITY = 0.94
-SAME_SPOT_SCENE_SIMILARITY = 0.78
-DUPLICATE_GEO_RADIUS_METERS = 50.0
+SAME_SPOT_SCENE_SIMILARITY = 0.85
+DUPLICATE_GEO_RADIUS_METERS = 30.0
 RESOLVED_COOLDOWN_MINUTES = 30
 MAX_EXIF_AGE_HOURS = 24
 SLA_TARGET_HOURS = 24
@@ -197,6 +203,15 @@ def format_sla_metrics(created_at: Optional[datetime], resolved_at: Optional[dat
     return {"elapsed_text": elapsed_text, "sla_status": sla_status}
 
 
+def load_bounded_rgb_image(image_bytes: bytes, check_exif: bool = True) -> Image.Image:
+    with Image.open(io.BytesIO(image_bytes)) as raw_image:
+        if check_exif:
+            validate_exif_recency(raw_image)
+        rgb = raw_image.convert("RGB")
+        rgb.thumbnail((640, 640))
+        return rgb
+
+
 def make_thumbnail_base64(image: Image.Image) -> str:
     thumb = image.copy()
     thumb.thumbnail((360, 360))
@@ -212,7 +227,8 @@ def decode_base64_image(data_url: str) -> Optional[Image.Image]:
     try:
         b64_part = data_url.split(",", 1)[1]
         raw = base64.b64decode(b64_part)
-        return Image.open(io.BytesIO(raw)).convert("RGB")
+        with Image.open(io.BytesIO(raw)) as img:
+            return img.convert("RGB")
     except Exception:
         return None
 
@@ -297,8 +313,9 @@ def check_duplicate_submission(
     pil_image: Image.Image,
     thumb_b64: str,
     location_str: str,
+    detected_category: str,
 ) -> None:
-    existing_reports = db.query(ThreatReport).order_by(ThreatReport.id.desc()).limit(30).all()
+    existing_reports = db.query(ThreatReport).order_by(ThreatReport.id.desc()).limit(25).all()
     new_coords = extract_lat_lng(location_str)
     now_utc = datetime.utcnow()
 
@@ -330,7 +347,8 @@ def check_duplicate_submission(
             )
 
         existing_coords = extract_lat_lng(existing.location)
-        if new_coords and existing_coords and sim >= SAME_SPOT_SCENE_SIMILARITY:
+        same_category = (existing.category or "").lower() == (detected_category or "").lower()
+        if new_coords and existing_coords and same_category and sim >= SAME_SPOT_SCENE_SIMILARITY:
             dist_m = haversine_meters(new_coords, existing_coords)
             if dist_m <= DUPLICATE_GEO_RADIUS_METERS:
                 if existing.status in ("Pending", "In Progress"):
@@ -356,7 +374,6 @@ def check_duplicate_submission(
 
 
 def run_local_clip_pipeline(image: Image.Image, category_hint: str) -> dict:
-    labels = [item[0] for item in PIPELINE_PROMPTS]
     texts = [item[1] for item in PIPELINE_PROMPTS]
     text_to_label = {item[1]: item[0] for item in PIPELINE_PROMPTS}
 
@@ -456,8 +473,10 @@ def is_clean_result(ai_result: dict) -> bool:
 # --- API Endpoints ---
 @app.get("/api/health")
 def health_check():
+    db_backend = "postgresql" if DATABASE_URL.startswith("postgresql") else "sqlite"
     return {
         "status": "healthy",
+        "database": db_backend,
         "pipeline": "Cloud CLIP Vision + Municipal SLA + Admin Override Pipeline",
         "model": MODEL_ID,
         "sla_target_hours": SLA_TARGET_HOURS,
@@ -478,66 +497,68 @@ async def analyze_image(
         raise HTTPException(status_code=400, detail="Uploaded file must be an image.")
 
     image_bytes = await file.read()
-    raw_image = Image.open(io.BytesIO(image_bytes))
-    validate_exif_recency(raw_image)
-    pil_image = raw_image.convert("RGB")
+    pil_image = load_bounded_rgb_image(image_bytes, check_exif=True)
+    del image_bytes
 
-    ai_result = run_local_clip_pipeline(pil_image, category)
+    try:
+        ai_result = run_local_clip_pipeline(pil_image, category)
 
-    if is_clean_result(ai_result):
+        if is_clean_result(ai_result):
+            return {
+                "id": None,
+                "ticket_created": False,
+                "user_id": user_id.strip() or "CIT-101",
+                "submitted_by": submitted_by.strip() or "Citizen User",
+                "category": "Clean Environment",
+                "issue_type": ai_result["issue_type"],
+                "location": location.strip() or "Unspecified Location",
+                "severity": "None",
+                "confidence": ai_result["confidence"],
+                "impact": ai_result["impact"],
+                "action_steps": ai_result["action_steps"],
+                "status": "Clean Environment (Not Saved to DB)",
+            }
+
+        thumb_b64 = make_thumbnail_base64(pil_image)
+        clean_location = location.strip() or "Unspecified Location"
+
+        check_duplicate_submission(db, pil_image, thumb_b64, clean_location, ai_result["category"])
+
+        report = ThreatReport(
+            user_id=user_id.strip() or "CIT-101",
+            submitted_by=submitted_by.strip() or "Citizen User",
+            category=ai_result["category"],
+            issue_type=ai_result["issue_type"],
+            location=clean_location,
+            severity=ai_result["severity"],
+            confidence=ai_result["confidence"],
+            impact=ai_result["impact"],
+            action_steps=json.dumps(ai_result["action_steps"]),
+            image_data=thumb_b64,
+            status="Pending",
+            assigned_ngo="Unassigned",
+        )
+        db.add(report)
+        db.commit()
+        db.refresh(report)
+
         return {
-            "id": None,
-            "ticket_created": False,
-            "user_id": user_id.strip() or "CIT-101",
-            "submitted_by": submitted_by.strip() or "Citizen User",
-            "category": "Clean Environment",
-            "issue_type": ai_result["issue_type"],
-            "location": location.strip() or "Unspecified Location",
-            "severity": "None",
-            "confidence": ai_result["confidence"],
-            "impact": ai_result["impact"],
-            "action_steps": ai_result["action_steps"],
-            "status": "Clean Environment (Not Saved to DB)",
+            "id": report.id,
+            "ticket_created": True,
+            "user_id": report.user_id,
+            "submitted_by": report.submitted_by,
+            "category": report.category,
+            "issue_type": report.issue_type,
+            "location": report.location,
+            "severity": report.severity,
+            "confidence": report.confidence,
+            "impact": report.impact,
+            "action_steps": json.loads(report.action_steps),
+            "image_data": report.image_data,
+            "status": report.status,
         }
-
-    thumb_b64 = make_thumbnail_base64(pil_image)
-    clean_location = location.strip() or "Unspecified Location"
-
-    check_duplicate_submission(db, pil_image, thumb_b64, clean_location)
-
-    report = ThreatReport(
-        user_id=user_id.strip() or "CIT-101",
-        submitted_by=submitted_by.strip() or "Citizen User",
-        category=ai_result["category"],
-        issue_type=ai_result["issue_type"],
-        location=clean_location,
-        severity=ai_result["severity"],
-        confidence=ai_result["confidence"],
-        impact=ai_result["impact"],
-        action_steps=json.dumps(ai_result["action_steps"]),
-        image_data=thumb_b64,
-        status="Pending",
-        assigned_ngo="Unassigned",
-    )
-    db.add(report)
-    db.commit()
-    db.refresh(report)
-
-    return {
-        "id": report.id,
-        "ticket_created": True,
-        "user_id": report.user_id,
-        "submitted_by": report.submitted_by,
-        "category": report.category,
-        "issue_type": report.issue_type,
-        "location": report.location,
-        "severity": report.severity,
-        "confidence": report.confidence,
-        "impact": report.impact,
-        "action_steps": json.loads(report.action_steps),
-        "image_data": report.image_data,
-        "status": report.status,
-    }
+    finally:
+        gc.collect()
 
 
 @app.get("/api/reports")
@@ -596,77 +617,80 @@ async def verify_cleanup_proof(
         raise HTTPException(status_code=400, detail="Proof of work must be an image file.")
 
     image_bytes = await file.read()
-    raw_image = Image.open(io.BytesIO(image_bytes))
-    validate_exif_recency(raw_image)
-    pil_image = raw_image.convert("RGB")
-    after_b64 = make_thumbnail_base64(pil_image)
+    pil_image = load_bounded_rgb_image(image_bytes, check_exif=True)
+    del image_bytes
 
-    if report.image_data and after_b64 == report.image_data:
-        raise HTTPException(
-            status_code=400,
-            detail="Duplicate Image Rejected: You uploaded the exact same 'Before' image.",
-        )
+    try:
+        after_b64 = make_thumbnail_base64(pil_image)
 
-    geo_note = "GPS verified"
-    report_coords = extract_lat_lng(report.location)
-    if report_coords and ngo_lat is not None and ngo_lng is not None:
-        dist_m = haversine_meters(report_coords, (ngo_lat, ngo_lng))
-        if dist_m > MAX_GEO_DISTANCE_METERS:
+        if report.image_data and after_b64 == report.image_data:
             raise HTTPException(
                 status_code=400,
-                detail=(
-                    f"Location Mismatch: Your GPS is {int(dist_m)}m away from the reported site "
-                    f"(must be within {int(MAX_GEO_DISTANCE_METERS)}m)."
-                ),
+                detail="Duplicate Image Rejected: You uploaded the exact same 'Before' image.",
             )
-        geo_note = f"GPS match: {int(dist_m)}m from site"
 
-    before_pil = decode_base64_image(report.image_data)
-    scene_sim_pct = 100.0
-    if before_pil is not None:
-        similarity = compute_scene_similarity(before_pil, pil_image)
-        scene_sim_pct = round(similarity * 100.0, 1)
-        if similarity < MIN_SCENE_SIMILARITY:
+        geo_note = "GPS verified"
+        report_coords = extract_lat_lng(report.location)
+        if report_coords and ngo_lat is not None and ngo_lng is not None:
+            dist_m = haversine_meters(report_coords, (ngo_lat, ngo_lng))
+            if dist_m > MAX_GEO_DISTANCE_METERS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Location Mismatch: Your GPS is {int(dist_m)}m away from the reported site "
+                        f"(must be within {int(MAX_GEO_DISTANCE_METERS)}m)."
+                    ),
+                )
+            geo_note = f"GPS match: {int(dist_m)}m from site"
+
+        before_pil = decode_base64_image(report.image_data)
+        scene_sim_pct = 100.0
+        if before_pil is not None:
+            similarity = compute_scene_similarity(before_pil, pil_image)
+            scene_sim_pct = round(similarity * 100.0, 1)
+            if similarity < MIN_SCENE_SIMILARITY:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Scene/Location Mismatch ({scene_sim_pct}% visual match): Uploaded photo does not match "
+                        f"the original site background. Capture a photo of the exact same spot."
+                    ),
+                )
+
+        audit = run_local_clip_pipeline(pil_image, "Auto-Detect")
+        if not is_clean_result(audit):
             raise HTTPException(
-                status_code=400,
+                status_code=422,
                 detail=(
-                    f"Scene/Location Mismatch ({scene_sim_pct}% visual match): Uploaded photo does not match "
-                    f"the original site background. Capture a photo of the exact same spot."
+                    f"AI Cleanliness Verification Failed: Site still shows '{audit['category']}' "
+                    f"({audit['confidence']}% confidence)."
                 ),
             )
 
-    audit = run_local_clip_pipeline(pil_image, "Auto-Detect")
-    if not is_clean_result(audit):
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                f"AI Cleanliness Verification Failed: Site still shows '{audit['category']}' "
-                f"({audit['confidence']}% confidence)."
-            ),
+        report.status = "Resolved"
+        report.assigned_ngo = ngo_name
+        report.after_image_data = after_b64
+        report.resolved_at = datetime.utcnow()
+        report.verification_note = (
+            f"Verified Same Site ({scene_sim_pct}% scene match, {geo_note}) & "
+            f"Clean Environment ({audit['confidence']}% AI confidence)."
         )
+        db.commit()
+        db.refresh(report)
 
-    report.status = "Resolved"
-    report.assigned_ngo = ngo_name
-    report.after_image_data = after_b64
-    report.resolved_at = datetime.utcnow()
-    report.verification_note = (
-        f"Verified Same Site ({scene_sim_pct}% scene match, {geo_note}) & "
-        f"Clean Environment ({audit['confidence']}% AI confidence)."
-    )
-    db.commit()
-    db.refresh(report)
-
-    sla = format_sla_metrics(report.created_at, report.resolved_at, report.status)
-    return {
-        "id": report.id,
-        "status": report.status,
-        "assigned_ngo": report.assigned_ngo,
-        "after_image_data": report.after_image_data,
-        "verification_note": report.verification_note,
-        "resolved_at": report.resolved_at.strftime("%Y-%m-%d %H:%M"),
-        "elapsed_text": sla["elapsed_text"],
-        "sla_status": sla["sla_status"],
-    }
+        sla = format_sla_metrics(report.created_at, report.resolved_at, report.status)
+        return {
+            "id": report.id,
+            "status": report.status,
+            "assigned_ngo": report.assigned_ngo,
+            "after_image_data": report.after_image_data,
+            "verification_note": report.verification_note,
+            "resolved_at": report.resolved_at.strftime("%Y-%m-%d %H:%M"),
+            "elapsed_text": sla["elapsed_text"],
+            "sla_status": sla["sla_status"],
+        }
+    finally:
+        gc.collect()
 
 
 class StatusUpdate(BaseModel):
