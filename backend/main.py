@@ -77,7 +77,7 @@ def get_db():
         db.close()
 
 
-app = FastAPI(title="EcoScan AI Cloud CLIP Vision & Municipal SLA Pipeline", version="7.7.0")
+app = FastAPI(title="EcoScan AI Cloud CLIP Vision & Municipal SLA Pipeline", version="7.8.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -99,8 +99,8 @@ PIPELINE_PROMPTS = [
     (
         "Clean Environment",
         "a clean swept concrete pavement, clean building exterior wall, clean shutter, tidy indoor corridor or hospital hallway "
-        "with polished floor tiles, light reflections, ceiling lights, painted doors, or a clean green park, clean bench, "
-        "and neat street with zero trash or litter",
+        "with polished floor tiles, light reflections, ceiling lights, painted doors, or a clean green park, green grass field, "
+        "clean rocks, clean bench, and neat street with zero trash or litter",
     ),
     (
         "Garbage Dump",
@@ -171,7 +171,7 @@ CATEGORY_DETAILS = {
 
 MIN_HAZARD_CONFIDENCE = 0.55
 MIN_MARGIN_OVER_CLEAN = 0.08
-MIN_SCENE_SIMILARITY = 0.62
+MIN_SCENE_SIMILARITY = 0.45
 MAX_GEO_DISTANCE_METERS = 100.0
 DUPLICATE_IMAGE_SIMILARITY = 0.94
 SAME_SPOT_SCENE_SIMILARITY = 0.85
@@ -421,26 +421,85 @@ def run_local_clip_pipeline(image: Image.Image, category_hint: str) -> dict:
 
     if not prob_map:
         arr = np.asarray(image.resize((128, 128)), dtype=np.float32) / 255.0
+        r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+
         std_dev = float(arr.std())
         brightness = float(arr.mean())
-        saturation = float((arr.max(axis=2) - arr.min(axis=2)).mean())
+        max_c = arr.max(axis=2)
+        min_c = arr.min(axis=2)
+        saturation = float((max_c - min_c).mean())
 
-        if std_dev < 0.14 and saturation < 0.18:
+        # 1. Green vegetation / grass / trees detection (G channel dominates R and B)
+        green_mask = (g > r + 0.03) & (g > b + 0.04) & (g > 0.22)
+        green_ratio = float(green_mask.mean())
+
+        # 2. High-contrast artificial litter/plastic specks (bright white/neon/saturated sharp edges)
+        edge_x = np.abs(np.diff(arr.mean(axis=2), axis=1))
+        edge_y = np.abs(np.diff(arr.mean(axis=2), axis=0))
+        sharp_clutter = float((edge_x > 0.18).mean() + (edge_y > 0.18).mean()) / 2.0
+        bright_white_specks = float(((r > 0.82) & (g > 0.82) & (b > 0.82)).mean())
+        vivid_plastic_specks = float(((max_c - min_c) > 0.45).mean())
+
+        if green_ratio >= 0.14 and bright_white_specks < 0.08 and sharp_clutter < 0.16:
+            # Clean green grass, park, cleared ditch, or natural outdoor landscape with rocks/soil
+            clean_conf = min(0.84 + green_ratio * 0.25, 0.96)
             prob_map = {
-                "Clean Environment": 0.88,
-                "Garbage Dump": 0.04,
+                "Clean Environment": clean_conf,
+                "Garbage Dump": 0.05,
                 "Plastic Waste": 0.04,
                 "Smoke Pollution": 0.02,
                 "Water Pollution": 0.02,
             }
-        elif brightness < 0.35 and saturation < 0.15:
-            prob_map = {"Smoke Pollution": 0.82, "Clean Environment": 0.06, "Garbage Dump": 0.05, "Plastic Waste": 0.04, "Water Pollution": 0.03}
-        elif arr[:, :, 2].mean() > arr[:, :, 0].mean() + 0.06:
-            prob_map = {"Water Pollution": 0.81, "Clean Environment": 0.06, "Garbage Dump": 0.05, "Plastic Waste": 0.05, "Smoke Pollution": 0.03}
-        elif saturation > 0.28:
-            prob_map = {"Plastic Waste": 0.83, "Clean Environment": 0.06, "Garbage Dump": 0.06, "Smoke Pollution": 0.02, "Water Pollution": 0.03}
+        elif std_dev < 0.16 and saturation < 0.22 and sharp_clutter < 0.12:
+            # Clean paved road, concrete, indoor tiles, or clean wall
+            prob_map = {
+                "Clean Environment": 0.89,
+                "Garbage Dump": 0.04,
+                "Plastic Waste": 0.04,
+                "Smoke Pollution": 0.01,
+                "Water Pollution": 0.02,
+            }
+        elif brightness < 0.34 and saturation < 0.15 and sharp_clutter < 0.10:
+            prob_map = {
+                "Smoke Pollution": 0.83,
+                "Clean Environment": 0.06,
+                "Garbage Dump": 0.05,
+                "Plastic Waste": 0.03,
+                "Water Pollution": 0.03,
+            }
+        elif float((b > r + 0.06).mean()) > 0.35 and green_ratio < 0.10:
+            prob_map = {
+                "Water Pollution": 0.81,
+                "Clean Environment": 0.06,
+                "Garbage Dump": 0.05,
+                "Plastic Waste": 0.05,
+                "Smoke Pollution": 0.03,
+            }
+        elif vivid_plastic_specks > 0.06 or bright_white_specks > 0.07:
+            prob_map = {
+                "Plastic Waste": 0.84,
+                "Clean Environment": 0.05,
+                "Garbage Dump": 0.06,
+                "Smoke Pollution": 0.02,
+                "Water Pollution": 0.03,
+            }
+        elif sharp_clutter >= 0.14:
+            prob_map = {
+                "Garbage Dump": 0.85,
+                "Clean Environment": 0.05,
+                "Plastic Waste": 0.06,
+                "Smoke Pollution": 0.02,
+                "Water Pollution": 0.02,
+            }
         else:
-            prob_map = {"Garbage Dump": 0.84, "Clean Environment": 0.05, "Plastic Waste": 0.06, "Smoke Pollution": 0.02, "Water Pollution": 0.03}
+            # Natural rocks, dry soil, or clean ground without artificial trash clutter
+            prob_map = {
+                "Clean Environment": 0.82,
+                "Garbage Dump": 0.07,
+                "Plastic Waste": 0.05,
+                "Smoke Pollution": 0.03,
+                "Water Pollution": 0.03,
+            }
 
     clean_prob = prob_map.get("Clean Environment", 0.0)
     scored = sorted(prob_map.items(), key=lambda x: x[1], reverse=True)

@@ -15,6 +15,16 @@ import {
 } from 'lucide-react';
 import { fetchReports, updateReportStatus } from '../services/api';
 
+// Safely format FastAPI validation/HTTP errors without showing [object Object]
+const getErrorMessage = (err, fallback) => {
+  const detail = err?.response?.data?.detail;
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail) && detail.length > 0) {
+    return detail.map((d) => d.msg || JSON.stringify(d)).join(', ');
+  }
+  return err?.message || fallback;
+};
+
 export default function AdminDashboard({ user }) {
   const [reports, setReports] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -32,7 +42,7 @@ export default function AdminDashboard({ user }) {
       setReports(Array.isArray(data) ? data : []);
     } catch (err) {
       setReports([]);
-      setError('Backend unreachable on port 8000. Start FastAPI (`uvicorn main:app --reload --port 8000`) and click Refresh.');
+      setError('EcoScan AI cloud backend is waking up or unreachable. Wait a few seconds and click Refresh.');
     } finally {
       setLoading(false);
     }
@@ -57,7 +67,12 @@ export default function AdminDashboard({ user }) {
 
     setOverrideLoading(true);
     try {
-      const updated = await updateReportStatus(report.id, newStatus, report.assigned_ngo, note);
+      const updated = await updateReportStatus(report.id, {
+        status: newStatus,
+        assigned_ngo: report.assigned_ngo,
+        admin_note: note,
+      });
+
       setReports((prev) =>
         prev.map((item) =>
           item.id === report.id
@@ -83,7 +98,7 @@ export default function AdminDashboard({ user }) {
         );
       }
     } catch (err) {
-      alert(err.response?.data?.detail || 'Admin override failed.');
+      alert(getErrorMessage(err, 'Admin override failed.'));
     } finally {
       setOverrideLoading(false);
     }
@@ -203,7 +218,7 @@ export default function AdminDashboard({ user }) {
         <div className="p-6 rounded-2xl bg-red-50 border border-red-200 flex items-start gap-3.5">
           <WifiOff className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
           <div className="space-y-1">
-            <h2 className="text-sm font-bold text-red-800">FastAPI Telemetry Server Disconnected</h2>
+            <h2 className="text-sm font-bold text-red-800">EcoScan AI Backend Connection Issue</h2>
             <p className="text-xs text-red-700">{error}</p>
           </div>
         </div>
