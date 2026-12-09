@@ -2,6 +2,41 @@ import React, { useState, useEffect } from 'react';
 import { fetchReports, updateReportStatus, verifyCleanupProof } from '../services/api';
 import { CheckCircle2, Clock, Camera, MapPin, ShieldCheck, AlertTriangle, RefreshCw, X } from 'lucide-react';
 
+// Helper to safely extract readable error strings from FastAPI responses
+const getErrorMessage = (err, fallback) => {
+  const detail = err?.response?.data?.detail;
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail) && detail.length > 0) {
+    return detail.map((d) => d.msg || JSON.stringify(d)).join(', ');
+  }
+  return err?.message || fallback;
+};
+
+// Compress high-res cleanup photo to max 800px JPEG before upload
+const compressImage = (file, maxDim = 800, quality = 0.8) =>
+  new Promise((resolve) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(objectUrl);
+      const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(img.width * scale);
+      canvas.height = Math.round(img.height * scale);
+      canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+      canvas.toBlob(
+        (blob) => resolve(blob ? new File([blob], file.name, { type: 'image/jpeg' }) : file),
+        'image/jpeg',
+        quality
+      );
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      resolve(file);
+    };
+    img.src = objectUrl;
+  });
+
 export default function NgoDashboard({ user }) {
   const [reports, setReports] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -34,7 +69,7 @@ export default function NgoDashboard({ user }) {
     loadTickets();
   }, []);
 
-  // Strict Hardware GPS Lock when Cleanup Modal opens (Fix #1: No GPS bypass)
+  // Strict Hardware GPS Lock when Cleanup Modal opens
   useEffect(() => {
     if (!selectedTicket) return;
     setNgoCoords(null);
@@ -57,36 +92,38 @@ export default function NgoDashboard({ user }) {
     );
   }, [selectedTicket]);
 
-  // Fix #7: Confirmation step before moving Pending -> In Progress
+  // Confirmation step before moving Pending -> In Progress
   const handleAcceptTicket = async (ticket) => {
     const confirmed = window.confirm(
       `Accept Ticket #ECO-${100 + ticket.id} (${ticket.category}) and commit your squad to 24h SLA cleanup?`
     );
     if (!confirmed) return;
     try {
-      await updateReportStatus(ticket.id, 'In Progress', ngoName);
+      await updateReportStatus(ticket.id, {
+        status: 'In Progress',
+        assigned_ngo: ngoName,
+      });
       await loadTickets();
     } catch (err) {
-      alert(err.response?.data?.detail || 'Failed to accept ticket.');
+      alert(getErrorMessage(err, 'Failed to accept ticket.'));
     }
   };
 
-  const handleFileChange = (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setProofFile(file);
-    setProofPreview(URL.createObjectURL(file));
+  const handleFileChange = async (e) => {
+    const rawFile = e.target.files?.[0];
+    if (!rawFile) return;
+    const compressed = await compressImage(rawFile);
+    setProofFile(compressed);
+    setProofPreview(URL.createObjectURL(compressed));
     setVerifyError('');
   };
 
   const handleVerifySubmit = async (e) => {
     e.preventDefault();
-    // Fix #5: Explicit validation message if photo is missing
     if (!proofFile) {
       setVerifyError('Live post-cleanup photo is required before verification.');
       return;
     }
-    // Fix #1: Block submission if GPS is denied/unavailable
     if (!ngoCoords) {
       setVerifyError('Hardware GPS lock is required to verify <= 100m site proximity. Enable location permission and retry.');
       return;
@@ -95,13 +132,19 @@ export default function NgoDashboard({ user }) {
     setVerifying(true);
     setVerifyError('');
     try {
-      await verifyCleanupProof(selectedTicket.id, proofFile, ngoName, ngoCoords);
+      const formData = new FormData();
+      formData.append('file', proofFile);
+      formData.append('ngo_name', ngoName);
+      formData.append('ngo_lat', String(ngoCoords.lat));
+      formData.append('ngo_lng', String(ngoCoords.lng));
+
+      await verifyCleanupProof(selectedTicket.id, formData);
       setSelectedTicket(null);
       setProofFile(null);
       setProofPreview('');
       await loadTickets();
     } catch (err) {
-      setVerifyError(err.response?.data?.detail || 'Cleanup verification failed.');
+      setVerifyError(getErrorMessage(err, 'Cleanup verification failed.'));
     } finally {
       setVerifying(false);
     }
@@ -200,7 +243,6 @@ export default function NgoDashboard({ user }) {
                 </div>
               </div>
 
-              {/* Fix #6: Strict State Transition (Pending -> Accept ONLY; In Progress -> Verify Cleanup ONLY) */}
               <div className="p-4 bg-slate-50 border-t border-slate-100">
                 {t.status === 'Pending' && (
                   <button
@@ -249,7 +291,6 @@ export default function NgoDashboard({ user }) {
               </button>
             </div>
 
-            {/* Fix #2: Updated threshold text to 62% to match backend & spec */}
             <div className="p-3 bg-blue-50 border border-blue-200 rounded-lg text-xs text-blue-900 space-y-1">
               <p className="font-semibold flex items-center gap-1.5">
                 <ShieldCheck className="w-4 h-4 text-blue-700" /> Anti-Spoofing Proof-of-Work Guardrails Active:
@@ -258,7 +299,6 @@ export default function NgoDashboard({ user }) {
               <p>• Must match at least <strong>62%</strong> of the original background scene via CLIP AI.</p>
             </div>
 
-            {/* GPS Lock Status Banner */}
             <div className={`p-3 rounded-lg text-xs font-medium border ${
               ngoCoords ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-red-50 border-red-200 text-red-700'
             }`}>
