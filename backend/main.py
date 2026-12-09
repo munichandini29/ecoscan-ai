@@ -5,11 +5,13 @@ import gc
 import math
 import json
 import base64
+import asyncio
 from datetime import datetime, timedelta
 from typing import Optional, Tuple
 import requests
 import numpy as np
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Depends
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlalchemy import create_engine, Column, Integer, String, Float, Text, DateTime
@@ -29,7 +31,14 @@ elif DATABASE_URL.startswith("postgresql://"):
 if DATABASE_URL.startswith("sqlite"):
     engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
 else:
-    engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_recycle=300)
+    engine = create_engine(
+        DATABASE_URL,
+        pool_size=3,
+        max_overflow=2,
+        pool_timeout=30,
+        pool_pre_ping=True,
+        pool_recycle=300,
+    )
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
@@ -68,7 +77,7 @@ def get_db():
         db.close()
 
 
-app = FastAPI(title="EcoScan AI Cloud CLIP Vision & Municipal SLA Pipeline", version="7.6.0")
+app = FastAPI(title="EcoScan AI Cloud CLIP Vision & Municipal SLA Pipeline", version="7.7.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -78,7 +87,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# --- Lightweight Cloud CLIP Config (< 65 MB RAM total) ---
+# Serialize heavy image uploads on 512MB Render container so concurrent users queue safely
+UPLOAD_SEMAPHORE = asyncio.Semaphore(1)
+
+# --- Lightweight Cloud CLIP Config ---
 MODEL_ID = "openai/clip-vit-base-patch32"
 HF_API_URL = f"https://api-inference.huggingface.co/models/{MODEL_ID}"
 HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
@@ -499,69 +511,72 @@ async def analyze_image(
     if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(status_code=400, detail="Uploaded file must be an image.")
 
-    image_bytes = await file.read()
-    pil_image = load_bounded_rgb_image(image_bytes, check_exif=True)
-    del image_bytes
+    async with UPLOAD_SEMAPHORE:
+        image_bytes = await file.read()
+        pil_image = await run_in_threadpool(load_bounded_rgb_image, image_bytes, True)
+        del image_bytes
 
-    try:
-        ai_result = run_local_clip_pipeline(pil_image, category)
+        try:
+            ai_result = await run_in_threadpool(run_local_clip_pipeline, pil_image, category)
 
-        if is_clean_result(ai_result):
+            if is_clean_result(ai_result):
+                return {
+                    "id": None,
+                    "ticket_created": False,
+                    "user_id": user_id.strip() or "CIT-101",
+                    "submitted_by": submitted_by.strip() or "Citizen User",
+                    "category": "Clean Environment",
+                    "issue_type": ai_result["issue_type"],
+                    "location": location.strip() or "Unspecified Location",
+                    "severity": "None",
+                    "confidence": ai_result["confidence"],
+                    "impact": ai_result["impact"],
+                    "action_steps": ai_result["action_steps"],
+                    "status": "Clean Environment (Not Saved to DB)",
+                }
+
+            thumb_b64 = await run_in_threadpool(make_thumbnail_base64, pil_image)
+            clean_location = location.strip() or "Unspecified Location"
+
+            await run_in_threadpool(
+                check_duplicate_submission, db, pil_image, thumb_b64, clean_location, ai_result["category"]
+            )
+
+            report = ThreatReport(
+                user_id=user_id.strip() or "CIT-101",
+                submitted_by=submitted_by.strip() or "Citizen User",
+                category=ai_result["category"],
+                issue_type=ai_result["issue_type"],
+                location=clean_location,
+                severity=ai_result["severity"],
+                confidence=ai_result["confidence"],
+                impact=ai_result["impact"],
+                action_steps=json.dumps(ai_result["action_steps"]),
+                image_data=thumb_b64,
+                status="Pending",
+                assigned_ngo="Unassigned",
+            )
+            db.add(report)
+            db.commit()
+            db.refresh(report)
+
             return {
-                "id": None,
-                "ticket_created": False,
-                "user_id": user_id.strip() or "CIT-101",
-                "submitted_by": submitted_by.strip() or "Citizen User",
-                "category": "Clean Environment",
-                "issue_type": ai_result["issue_type"],
-                "location": location.strip() or "Unspecified Location",
-                "severity": "None",
-                "confidence": ai_result["confidence"],
-                "impact": ai_result["impact"],
-                "action_steps": ai_result["action_steps"],
-                "status": "Clean Environment (Not Saved to DB)",
+                "id": report.id,
+                "ticket_created": True,
+                "user_id": report.user_id,
+                "submitted_by": report.submitted_by,
+                "category": report.category,
+                "issue_type": report.issue_type,
+                "location": report.location,
+                "severity": report.severity,
+                "confidence": report.confidence,
+                "impact": report.impact,
+                "action_steps": json.loads(report.action_steps),
+                "image_data": report.image_data,
+                "status": report.status,
             }
-
-        thumb_b64 = make_thumbnail_base64(pil_image)
-        clean_location = location.strip() or "Unspecified Location"
-
-        check_duplicate_submission(db, pil_image, thumb_b64, clean_location, ai_result["category"])
-
-        report = ThreatReport(
-            user_id=user_id.strip() or "CIT-101",
-            submitted_by=submitted_by.strip() or "Citizen User",
-            category=ai_result["category"],
-            issue_type=ai_result["issue_type"],
-            location=clean_location,
-            severity=ai_result["severity"],
-            confidence=ai_result["confidence"],
-            impact=ai_result["impact"],
-            action_steps=json.dumps(ai_result["action_steps"]),
-            image_data=thumb_b64,
-            status="Pending",
-            assigned_ngo="Unassigned",
-        )
-        db.add(report)
-        db.commit()
-        db.refresh(report)
-
-        return {
-            "id": report.id,
-            "ticket_created": True,
-            "user_id": report.user_id,
-            "submitted_by": report.submitted_by,
-            "category": report.category,
-            "issue_type": report.issue_type,
-            "location": report.location,
-            "severity": report.severity,
-            "confidence": report.confidence,
-            "impact": report.impact,
-            "action_steps": json.loads(report.action_steps),
-            "image_data": report.image_data,
-            "status": report.status,
-        }
-    finally:
-        gc.collect()
+        finally:
+            gc.collect()
 
 
 @app.get("/api/reports")
@@ -619,81 +634,82 @@ async def verify_cleanup_proof(
     if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(status_code=400, detail="Proof of work must be an image file.")
 
-    image_bytes = await file.read()
-    pil_image = load_bounded_rgb_image(image_bytes, check_exif=True)
-    del image_bytes
+    async with UPLOAD_SEMAPHORE:
+        image_bytes = await file.read()
+        pil_image = await run_in_threadpool(load_bounded_rgb_image, image_bytes, True)
+        del image_bytes
 
-    try:
-        after_b64 = make_thumbnail_base64(pil_image)
+        try:
+            after_b64 = await run_in_threadpool(make_thumbnail_base64, pil_image)
 
-        if report.image_data and after_b64 == report.image_data:
-            raise HTTPException(
-                status_code=400,
-                detail="Duplicate Image Rejected: You uploaded the exact same 'Before' image.",
-            )
-
-        geo_note = "GPS verified"
-        report_coords = extract_lat_lng(report.location)
-        if report_coords and ngo_lat is not None and ngo_lng is not None:
-            dist_m = haversine_meters(report_coords, (ngo_lat, ngo_lng))
-            if dist_m > MAX_GEO_DISTANCE_METERS:
+            if report.image_data and after_b64 == report.image_data:
                 raise HTTPException(
                     status_code=400,
-                    detail=(
-                        f"Location Mismatch: Your GPS is {int(dist_m)}m away from the reported site "
-                        f"(must be within {int(MAX_GEO_DISTANCE_METERS)}m)."
-                    ),
+                    detail="Duplicate Image Rejected: You uploaded the exact same 'Before' image.",
                 )
-            geo_note = f"GPS match: {int(dist_m)}m from site"
 
-        before_pil = decode_base64_image(report.image_data)
-        scene_sim_pct = 100.0
-        if before_pil is not None:
-            similarity = compute_scene_similarity(before_pil, pil_image)
-            scene_sim_pct = round(similarity * 100.0, 1)
-            if similarity < MIN_SCENE_SIMILARITY:
+            geo_note = "GPS verified"
+            report_coords = extract_lat_lng(report.location)
+            if report_coords and ngo_lat is not None and ngo_lng is not None:
+                dist_m = haversine_meters(report_coords, (ngo_lat, ngo_lng))
+                if dist_m > MAX_GEO_DISTANCE_METERS:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"Location Mismatch: Your GPS is {int(dist_m)}m away from the reported site "
+                            f"(must be within {int(MAX_GEO_DISTANCE_METERS)}m)."
+                        ),
+                    )
+                geo_note = f"GPS match: {int(dist_m)}m from site"
+
+            before_pil = decode_base64_image(report.image_data)
+            scene_sim_pct = 100.0
+            if before_pil is not None:
+                similarity = await run_in_threadpool(compute_scene_similarity, before_pil, pil_image)
+                scene_sim_pct = round(similarity * 100.0, 1)
+                if similarity < MIN_SCENE_SIMILARITY:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"Scene/Location Mismatch ({scene_sim_pct}% visual match): Uploaded photo does not match "
+                            f"the original site background. Capture a photo of the exact same spot."
+                        ),
+                    )
+
+            audit = await run_in_threadpool(run_local_clip_pipeline, pil_image, "Auto-Detect")
+            if not is_clean_result(audit):
                 raise HTTPException(
-                    status_code=400,
+                    status_code=422,
                     detail=(
-                        f"Scene/Location Mismatch ({scene_sim_pct}% visual match): Uploaded photo does not match "
-                        f"the original site background. Capture a photo of the exact same spot."
+                        f"AI Cleanliness Verification Failed: Site still shows '{audit['category']}' "
+                        f"({audit['confidence']}% confidence)."
                     ),
                 )
 
-        audit = run_local_clip_pipeline(pil_image, "Auto-Detect")
-        if not is_clean_result(audit):
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    f"AI Cleanliness Verification Failed: Site still shows '{audit['category']}' "
-                    f"({audit['confidence']}% confidence)."
-                ),
+            report.status = "Resolved"
+            report.assigned_ngo = ngo_name
+            report.after_image_data = after_b64
+            report.resolved_at = datetime.utcnow()
+            report.verification_note = (
+                f"Verified Same Site ({scene_sim_pct}% scene match, {geo_note}) & "
+                f"Clean Environment ({audit['confidence']}% AI confidence)."
             )
+            db.commit()
+            db.refresh(report)
 
-        report.status = "Resolved"
-        report.assigned_ngo = ngo_name
-        report.after_image_data = after_b64
-        report.resolved_at = datetime.utcnow()
-        report.verification_note = (
-            f"Verified Same Site ({scene_sim_pct}% scene match, {geo_note}) & "
-            f"Clean Environment ({audit['confidence']}% AI confidence)."
-        )
-        db.commit()
-        db.refresh(report)
-
-        sla = format_sla_metrics(report.created_at, report.resolved_at, report.status)
-        return {
-            "id": report.id,
-            "status": report.status,
-            "assigned_ngo": report.assigned_ngo,
-            "after_image_data": report.after_image_data,
-            "verification_note": report.verification_note,
-            "resolved_at": report.resolved_at.strftime("%Y-%m-%d %H:%M"),
-            "elapsed_text": sla["elapsed_text"],
-            "sla_status": sla["sla_status"],
-        }
-    finally:
-        gc.collect()
+            sla = format_sla_metrics(report.created_at, report.resolved_at, report.status)
+            return {
+                "id": report.id,
+                "status": report.status,
+                "assigned_ngo": report.assigned_ngo,
+                "after_image_data": report.after_image_data,
+                "verification_note": report.verification_note,
+                "resolved_at": report.resolved_at.strftime("%Y-%m-%d %H:%M"),
+                "elapsed_text": sla["elapsed_text"],
+                "sla_status": sla["sla_status"],
+            }
+        finally:
+            gc.collect()
 
 
 class StatusUpdate(BaseModel):
