@@ -1,58 +1,50 @@
 import axios from 'axios';
 
-const API_BASE =
-  import.meta.env.VITE_API_URL || 'https://ecoscan-ai-z9xn.onrender.com/api';
+const API_BASE_URL = (
+  import.meta.env.VITE_API_URL || 'https://ecoscan-ai-z9xn.onrender.com'
+).replace(/\/$/, '');
 
-export const analyzeThreatImage = async (file, category, location, user) => {
-  const formData = new FormData();
-  formData.append('file', file);
-  formData.append('category', category);
-  formData.append('location', location);
-  formData.append('user_id', user?.userId || 'CIT-101');
-  formData.append('submitted_by', user?.name || 'Citizen User');
+const api = axios.create({
+  baseURL: API_BASE_URL,
+  timeout: 60000, // 60s timeout for Render wake-up & multi-user upload queue
+});
 
-  const response = await axios.post(`${API_BASE}/analyze`, formData, {
-    timeout: 60000,
+export const checkHealth = async () => {
+  const res = await api.get('/api/health');
+  return res.data;
+};
+
+export const fetchReports = async (userId = null, status = null) => {
+  const params = {};
+  if (userId) params.user_id = userId;
+  if (status && status !== 'All') params.status = status;
+  const res = await api.get('/api/reports', { params });
+  return res.data;
+};
+
+export const analyzeImage = async (formData) => {
+  const res = await api.post('/api/analyze', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
   });
-  return response.data;
+  return res.data;
 };
 
-export const fetchReports = async (params = {}) => {
-  const response = await axios.get(`${API_BASE}/reports`, {
-    params,
-    timeout: 60000,
+export const verifyCleanupProof = async (reportId, formData) => {
+  const res = await api.post(`/api/reports/${reportId}/verify-cleanup`, formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
   });
-  return response.data;
+  return res.data;
 };
 
-export const verifyCleanupProof = async (reportId, file, ngoName, coords = null) => {
-  const formData = new FormData();
-  formData.append('file', file);
-  formData.append('ngo_name', ngoName);
-  if (coords?.lat != null && coords?.lng != null) {
-    formData.append('ngo_lat', String(coords.lat));
-    formData.append('ngo_lng', String(coords.lng));
-  }
-
-  const response = await axios.post(`${API_BASE}/reports/${reportId}/verify-cleanup`, formData, {
-    timeout: 60000,
-  });
-  return response.data;
+export const updateReportStatus = async (reportId, payload) => {
+  const res = await api.patch(`/api/reports/${reportId}`, payload);
+  return res.data;
 };
 
-export const updateReportStatus = async (id, status, assigned_ngo, admin_note = null) => {
-  const response = await axios.patch(
-    `${API_BASE}/reports/${id}`,
-    { status, assigned_ngo, admin_note },
-    { timeout: 60000 }
-  );
-  return response.data;
+export const deleteReport = async (reportId, userId = null) => {
+  const params = userId ? { user_id: userId } : {};
+  const res = await api.delete(`/api/reports/${reportId}`, { params });
+  return res.data;
 };
 
-export const deleteReport = async (id, userId) => {
-  const response = await axios.delete(`${API_BASE}/reports/${id}`, {
-    params: { user_id: userId },
-    timeout: 60000,
-  });
-  return response.data;
-};
+export default api;

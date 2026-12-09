@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import { fetchReports, deleteReport } from '../services/api';
 import {
@@ -21,24 +21,40 @@ export default function DashboardPage({ user }) {
   const [statusFilter, setStatusFilter] = useState('All');
   const [deletingId, setDeletingId] = useState(null);
 
-  const currentUserId = user?.id || 'CIT-101';
+  // Read logged-in user ID across possible user prop or localStorage keys
+  const storedUser = (() => {
+    try {
+      return JSON.parse(localStorage.getItem('ecoscan_user') || localStorage.getItem('user') || 'null');
+    } catch {
+      return null;
+    }
+  })();
 
-  const loadReports = async () => {
+  const activeUser = user || storedUser;
+  const currentUserId = (
+    activeUser?.id ||
+    activeUser?.user_id ||
+    activeUser?.userId ||
+    activeUser?.citizenId ||
+    'CIT-101'
+  ).trim();
+
+  const loadReports = useCallback(async () => {
     setLoading(true);
     setError('');
     try {
-      const data = await fetchReports();
+      const data = await fetchReports(currentUserId);
       setReports(Array.isArray(data) ? data : []);
     } catch (err) {
       setError('Unable to reach EcoScan AI backend. Please verify the server is running.');
     } finally {
       setLoading(false);
     }
-  };
+  }, [currentUserId]);
 
   useEffect(() => {
     loadReports();
-  }, []);
+  }, [loadReports]);
 
   const handleWithdrawReport = async (report) => {
     const confirmed = window.confirm(
@@ -57,10 +73,11 @@ export default function DashboardPage({ user }) {
     }
   };
 
-  // Filter reports belonging to the logged-in citizen (or all if demo view)
-  const myReports = reports.filter((r) => !r.user_id || r.user_id === currentUserId);
+  // Strict per-user isolation: show ONLY reports submitted by the logged-in user ID
+  const myReports = reports.filter(
+    (r) => (r.user_id || '').trim().toUpperCase() === currentUserId.toUpperCase()
+  );
 
-  // Fix #3: Active Tickets counts ONLY Pending + In Progress (excludes Resolved/Rejected)
   const activeTicketsCount = myReports.filter(
     (r) => r.status === 'Pending' || r.status === 'In Progress'
   ).length;
@@ -68,7 +85,6 @@ export default function DashboardPage({ user }) {
   const inProgressCount = myReports.filter((r) => r.status === 'In Progress').length;
   const resolvedCount = myReports.filter((r) => r.status === 'Resolved').length;
 
-  // Fix #4: Status filter supports All, Pending, In Progress, and Resolved
   const filteredReports = myReports.filter((r) => {
     const matchesStatus = statusFilter === 'All' || r.status === statusFilter;
     const q = searchQuery.trim().toLowerCase();
@@ -176,7 +192,7 @@ export default function DashboardPage({ user }) {
           <ShieldAlert className="w-10 h-10 text-slate-400 mx-auto" />
           <h3 className="text-base font-semibold text-slate-800">No Hazard Tickets Found</h3>
           <p className="text-sm text-slate-500">
-            No reports match your current filter. Click "New AI Scan" to report a civic sanitation issue.
+            No reports logged for {currentUserId}. Click "New AI Scan" to report a civic sanitation issue.
           </p>
         </div>
       ) : (
