@@ -9,7 +9,11 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.time.LocalDateTime;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 
 @RestController
 @RequestMapping("/api")
@@ -36,7 +40,7 @@ public class ThreatReportController {
     }
 
     @GetMapping("/reports")
-    public List> getReports(
+    public List<Map<String, Object>> getReports(
             @RequestParam(name = "user_id", required = false) String userId,
             @RequestParam(name = "status", required = false) String status) {
 
@@ -49,7 +53,7 @@ public class ThreatReportController {
             reports = repository.findAllByOrderByIdDesc();
         }
 
-        List> response = new ArrayList<>();
+        List<Map<String, Object>> response = new ArrayList<>();
         for (ThreatReport r : reports) {
             Map<String, String> sla = governanceService.computeSlaMetrics(r);
             Map<String, Object> item = new LinkedHashMap<>();
